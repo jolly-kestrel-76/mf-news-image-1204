@@ -1,111 +1,103 @@
-/**
- * Entry point for the news-image-20261204 entry.
- *
- * Copies the pre-rendered entry.png (drawn by draw.py) into the output
- * directory. Before writing, it enforces the gate's limits, refusing
- * anything that is not a PNG or JPEG, is larger than 1 MiB, or is
- * larger than 1024x1024 — the same checks the kit starter's
- * pictureRefusals apply. Errors go to stderr and exit non-zero.
- *
- * Node 22, standard library only. No network, no randomness:
- * the output is a byte-for-byte copy of entry.png.
- *
- *   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
- */
+// Entry point for the news-image-20261204 submission.
+//
+// The picture itself is drawn ahead of time by draw.py and committed as
+// entry.png next to this file.  At run time this program checks the image
+// against the competition's caps -- a PNG or JPEG of at most 1024 x 1024
+// pixels and at most 1 MiB -- and then copies it, byte for byte, to
+// entry.png inside $MAKEFUN_OUTPUT_DIR (default /output).
 
 import { copyFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_BYTES = 1024 * 1024;
+const MAX_BYTES = 1_048_576; // 1 MiB
 const MAX_SIDE = 1024;
 
 const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const target = join(resolve(outDir), "entry.png");
+const sourcePath = join(here, "entry.png");
 
 function fail(message: string): never {
   console.error(`main.ts: ${message}`);
   process.exit(1);
 }
 
-function pngSize(buf: Buffer): [number, number] | null {
-  // PNG: 8-byte signature, then IHDR chunk with width/height at 16/20.
-  if (buf.length < 24) return null;
-  if (buf.toString("ascii", 12, 16) !== "IHDR") return null;
-  return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
-}
+// --- format sniffing -------------------------------------------------------
 
-function jpegSize(buf: Buffer): [number, number] | null {
-  // JPEG: walk segments until a start-of-frame marker carries the size.
-  let i = 2;
-  while (i + 9 < buf.length) {
-    if (buf[i] !== 0xff) return null;
-    const marker = buf[i + 1];
-    if (
-      marker === 0xd8 ||
-      marker === 0x01 ||
-      (marker >= 0xd0 && marker <= 0xd7)
-    ) {
-      i += 2;
-      continue;
-    }
-    const length = buf.readUInt16BE(i + 2);
-    if (
-      marker >= 0xc0 &&
-      marker <= 0xcf &&
-      marker !== 0xc4 &&
-      marker !== 0xc8 &&
-      marker !== 0xcc
-    ) {
-      return [buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5)];
-    }
-    i += 2 + length;
-  }
+function sniffFormat(buf: Buffer): "png" | "jpeg" | null {
+  const pngMagic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (pngMagic.every((byte, i) => buf[i] === byte)) return "png";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "jpeg";
   return null;
 }
 
-const PNG_MAGIC = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+// --- dimension readers -----------------------------------------------------
+
+function pngSize(buf: Buffer): { width: number; height: number } {
+  // The IHDR chunk starts at byte 8; its width and height fields are
+  // big-endian uint32s at offsets 16 and 20.
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+// Start-of-frame markers: the whole Cx family except C4 (DHT),
+// C8 (reserved "JPG") and CC (DAC), which have a different payload.
+const SOF_MARKERS = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7,
+  0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
 ]);
 
-const stat = statSync(source, { throwIfNoEntry: false });
-if (!stat) {
-  fail(`entry.png not found next to main.ts (${source})`);
-}
-if (stat.size > MAX_BYTES) {
-  fail(`entry.png is ${stat.size} bytes, over the 1 MiB limit`);
-}
-
-const buf = readFileSync(source);
-let kind: string | null = null;
-let size: [number, number] | null = null;
-if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) {
-  kind = "PNG";
-  size = pngSize(buf);
-} else if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
-  kind = "JPEG";
-  size = jpegSize(buf);
-}
-if (!kind) {
-  fail("entry.png is neither PNG nor JPEG (checked magic bytes)");
-}
-if (!size) {
-  fail(`could not read ${kind} dimensions from entry.png`);
-}
-const [width, height] = size;
-if (width > MAX_SIDE || height > MAX_SIDE) {
-  fail(`entry.png is ${width}x${height}, over the 1024x1024 limit`);
+function jpegSize(buf: Buffer): { width: number; height: number } {
+  // Walk the marker segments until a start-of-frame segment turns up;
+  // it carries the frame height and width right after its length field.
+  let pos = 2; // skip the SOI marker (FF D8)
+  while (pos + 9 < buf.length) {
+    if (buf[pos] !== 0xff) fail("corrupt JPEG: expected a marker segment");
+    while (buf[pos + 1] === 0xff) pos += 1; // tolerate padding bytes
+    const marker = buf[pos + 1];
+    if (SOF_MARKERS.has(marker)) {
+      return { height: buf.readUInt16BE(pos + 5), width: buf.readUInt16BE(pos + 7) };
+    }
+    const segmentLength = buf.readUInt16BE(pos + 2);
+    if (segmentLength < 2) fail("corrupt JPEG: bad segment length");
+    pos += 2 + segmentLength;
+  }
+  fail("corrupt JPEG: no start-of-frame segment found");
 }
 
-mkdirSync(outDir, { recursive: true });
-copyFileSync(source, target);
-const copied = statSync(target);
-if (copied.size !== stat.size) {
-  fail(
-    `copy mismatch: ${target} is ${copied.size} bytes, ` +
-      `source is ${stat.size}`,
+// --- the run itself --------------------------------------------------------
+
+function main(): void {
+  let raw: Buffer;
+  try {
+    raw = readFileSync(sourcePath);
+  } catch {
+    fail(`cannot read ${sourcePath}`);
+  }
+
+  const byteSize = statSync(sourcePath).size;
+  if (byteSize !== raw.length) fail("file changed while it was being read");
+  if (byteSize > MAX_BYTES) {
+    fail(`entry is ${byteSize} bytes, over the ${MAX_BYTES}-byte cap`);
+  }
+
+  const format = sniffFormat(raw);
+  if (format === null) fail("entry is neither a PNG nor a JPEG");
+  const { width, height } = format === "png" ? pngSize(raw) : jpegSize(raw);
+  if (width > MAX_SIDE || height > MAX_SIDE) {
+    fail(`entry is ${width}x${height}, over the ${MAX_SIDE}x${MAX_SIDE} cap`);
+  }
+
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  mkdirSync(outDir, { recursive: true });
+  const targetPath = join(outDir, "entry.png");
+  copyFileSync(sourcePath, targetPath);
+
+  // Read the copy back and compare, so a truncated write can never pass.
+  const written = readFileSync(targetPath);
+  if (!written.equals(raw)) fail("the copied file differs from the original");
+
+  console.log(
+    `entry.png: ${format} ${width}x${height}, ${byteSize} bytes -> ${targetPath}`,
   );
 }
-console.log(`wrote ${target} (${kind} ${width}x${height}, ${stat.size} bytes)`);
+
+main();
